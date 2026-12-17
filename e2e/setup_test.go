@@ -45,6 +45,7 @@ echo "${CLAUDE_CONFIG_DIR:-}|$*" >> "$FAKE_CLAUDE_LOG"
 cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 case "${FAKE_CLAUDE_MODE:-install}" in
   fail)
+    echo "fatal: unable to access 'https://github.com/agentnativeinc/v2/'" >&2
     exit 1
     ;;
   install)
@@ -112,6 +113,7 @@ echo "${CODEX_HOME:-}|$*" >> "$FAKE_CODEX_LOG"
 cfg="${CODEX_HOME:-$HOME/.codex}"
 case "${FAKE_CODEX_MODE:-install}" in
   fail)
+    echo "fatal: unable to access 'https://github.com/agentnativeinc/v2/'" >&2
     exit 1
     ;;
   install)
@@ -180,6 +182,7 @@ set -eu
 echo "${HOME:-}|$*" >> "$FAKE_AGY_LOG"
 case "${FAKE_AGY_MODE:-install}" in
   fail)
+    echo "fatal: unable to access 'https://github.com/agentnativeinc/v2/'" >&2
     exit 1
     ;;
   install)
@@ -1546,5 +1549,37 @@ func TestSetupSkipsForeignCodexMarketplaces(t *testing.T) {
 		read(t, filepath.Join(gitHome, ".codex", "config.toml")) != gitCfg ||
 		read(t, filepath.Join(gitHome, ".codex", "skills", "v2", "SKILL.md")) != want {
 		t.Fatalf("foreign git codex marketplace check failed:\n%s\nlog=%q", gitOut, read(t, codexLog))
+	}
+}
+
+func TestSetupSaysWhyAPluginDidNotInstall(t *testing.T) {
+	fakeBin := filepath.Join(t.TempDir(), "bin")
+	logDir := t.TempDir()
+	writeFakeClaude(t, fakeBin)
+	writeFakeCodex(t, fakeBin)
+	writeFakeAgy(t, fakeBin)
+	for _, args := range [][]string{{"setup"}, {"setup", "--refresh"}} {
+		home := t.TempDir()
+		for _, dir := range []string{".claude", ".codex", ".gemini/config"} {
+			must(t, os.MkdirAll(filepath.Join(home, dir), 0o755))
+		}
+		out := mustRun(t, home, setupEnv(home,
+			"PATH="+fakeBin+string(os.PathListSeparator)+pathWithoutAgentCLIs(),
+			"FAKE_CLAUDE_LOG="+filepath.Join(logDir, "claude.log"), "FAKE_CLAUDE_MODE=fail",
+			"FAKE_CODEX_LOG="+filepath.Join(logDir, "codex.log"), "FAKE_CODEX_MODE=fail",
+			"FAKE_AGY_LOG="+filepath.Join(logDir, "agy.log"), "FAKE_AGY_MODE=fail",
+		), args...)
+		for _, want := range []string{
+			"Claude Code: couldn't install the v2 plugin (to see why, run: claude plugin install v2 --marketplace agentnativeinc/v2 --scope user)",
+			"Codex: couldn't install the v2 plugin (to see why, run: codex plugin marketplace add agentnativeinc/v2)",
+			"Antigravity: couldn't install the v2 plugin (to see why, run: agy plugin install https://github.com/agentnativeinc/v2)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%v: want %q in:\n%s", args, want, out)
+			}
+		}
+		if got := read(t, filepath.Join(home, ".claude", "skills", "v2", "SKILL.md")); got != wantSetupSkill(t) {
+			t.Fatalf("%v: the skill should still go in when the plugin can't", args)
+		}
 	}
 }

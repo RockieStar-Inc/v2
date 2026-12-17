@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 var (
@@ -499,5 +502,143 @@ func TestUpdateCodexAndAntigravityPluginLifecycle(t *testing.T) {
 	if read(t, filepath.Join(homeOff, ".codex", "skills", "v2", "SKILL.md")) != want ||
 		read(t, filepath.Join(homeOff, ".gemini", "config", "skills", "v2", "SKILL.md")) != want {
 		t.Fatalf("offline fallback SKILL.md mismatch")
+	}
+}
+
+func TestNewVersionSetsUpAgentsOnItsFirstCommand(t *testing.T) {
+	buildReleases(t)
+	fakeBin := filepath.Join(t.TempDir(), "bin")
+	logPath := filepath.Join(t.TempDir(), "claude.log")
+	writeFakeClaude(t, fakeBin)
+	site := startSite(t)
+	installCall := "|plugin install v2 --marketplace agentnativeinc/v2 --scope user\n"
+	newHome := func() string {
+		home := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o755))
+		put(t, filepath.Dir(logPath), filepath.Base(logPath), "")
+		return home
+	}
+	// guide returns stdout and stderr apart, to show setup leaves the command's own output alone.
+	guide := func(home, claudeMode string) (string, string) {
+		cmd := exec.Command(newBin, "guide")
+		cmd.Dir = home
+		cmd.Env = append(os.Environ(), setupEnv(home, "V2_SERVER="+site.url, "PATH="+fakeBin+string(os.PathListSeparator)+pathWithoutAgentCLIs(),
+			"FAKE_CLAUDE_LOG="+logPath, "FAKE_CLAUDE_MODE="+claudeMode)...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		stdout, err := cmd.Output()
+		must(t, err)
+		return string(stdout), stderr.String()
+	}
+
+	home := newHome()
+	if out, _ := runBin(t, newBin, home, setupEnv(home, "PATH="+fakeBin, "FAKE_CLAUDE_LOG="+logPath), "--version"); out != "v2 version v0.9.1\n" || read(t, logPath) != "" {
+		t.Fatalf("--version is how v2 update checks a download, so it sets nothing up: %q, calls %q", out, read(t, logPath))
+	}
+	stdout, stderr := guide(home, "install")
+	if !strings.Contains(stderr, "Claude Code: installed plugin (v2@agentnativeinc)") || read(t, logPath) != installCall {
+		t.Fatalf("first command: calls %q, stderr:\n%s", read(t, logPath), stderr)
+	}
+	if again, stderr := guide(home, "install"); again != stdout || stderr != "" || read(t, logPath) != installCall {
+		t.Fatalf("second command: calls %q, stderr %q, same stdout %v", read(t, logPath), stderr, again == stdout)
+	}
+
+	home = newHome()
+	if _, stderr := guide(home, "fail"); !strings.Contains(stderr, "Claude Code: couldn't install the v2 plugin") {
+		t.Fatalf("a failed setup says so: %s", stderr)
+	}
+	if _, stderr := guide(home, "fail"); stderr != "" || read(t, logPath) != installCall {
+		t.Fatalf("a failed setup is shown once, not on every command: calls %q, stderr %q", read(t, logPath), stderr)
+	}
+
+	home = newHome()
+	hang := filepath.Join(t.TempDir(), "bin")
+	must(t, os.MkdirAll(hang, 0o755))
+	started := filepath.Join(t.TempDir(), "started")
+	must(t, os.WriteFile(filepath.Join(hang, "claude"), []byte("#!/bin/sh\ntouch "+started+"\nsleep 30\n"), 0o755))
+	cmd := exec.Command(newBin, "guide")
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), setupEnv(home, "V2_SERVER="+site.url, "PATH="+hang+string(os.PathListSeparator)+pathWithoutAgentCLIs())...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	must(t, cmd.Start())
+	for !exists(started) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	must(t, syscall.Kill(-cmd.Process.Pid, syscall.SIGINT))
+	_ = cmd.Wait()
+	if _, stderr := guide(home, "install"); !strings.Contains(stderr, "Claude Code: installed plugin") {
+		t.Fatalf("a setup cut short by Ctrl-C runs again on the next command: %s", stderr)
+	}
+}
+
+func TestFirstCommandAfterUpdateDoesNotSetUpAgain(t *testing.T) {
+	fakeBin := filepath.Join(t.TempDir(), "bin")
+	logPath := filepath.Join(t.TempDir(), "claude.log")
+	writeFakeClaude(t, fakeBin)
+	installCall := "|plugin install v2 --marketplace agentnativeinc/v2 --scope user\n"
+	releases, env, installedBin, link := installed(t)
+	home := envValue(env, "HOME")
+	must(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o755))
+	b, _ := os.ReadFile(newBin)
+	publish(t, releases, "v0.9.1", b, releaseKey)
+	put(t, filepath.Dir(logPath), filepath.Base(logPath), "")
+	env = setupEnv(home, "V2_SERVER="+releases.url, "PATH="+fakeBin+string(os.PathListSeparator)+pathWithoutAgentCLIs(), "FAKE_CLAUDE_LOG="+logPath)
+	if out, code := runBin(t, link, t.TempDir(), env, "update"); code != 0 || read(t, logPath) != installCall {
+		t.Fatalf("update: exit %d, calls %q:\n%s", code, read(t, logPath), out)
+	}
+	if out, _ := runBin(t, installedBin, home, env, "guide"); strings.Contains(out, "Claude Code") || read(t, logPath) != installCall {
+		t.Fatalf("first command after update set up again: calls %q:\n%s", read(t, logPath), out)
+	}
+}
+
+func TestUpdateShowsWhySetupFailed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 0555")
+	}
+	site, env, installedBin, link := installed(t)
+	home := envValue(env, "HOME")
+	env = setupEnv(home, "V2_SERVER="+site.url)
+	skills := filepath.Join(home, ".claude", "skills")
+	must(t, os.MkdirAll(skills, 0o755))
+	must(t, os.Chmod(skills, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(skills, 0o755) })
+	b, _ := os.ReadFile(newBin)
+	publish(t, site, "v0.9.1", b, releaseKey)
+	out, code := runBin(t, link, t.TempDir(), env, "update")
+	if code != 0 || !strings.Contains(out, "v0.9.0 -> v0.9.1") || !strings.Contains(out, "Error: Claude Code:") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if out, _ := runBin(t, installedBin, home, env, "guide"); strings.Contains(out, "Claude Code") {
+		t.Fatalf("a failed setup is shown once, not again on the next command:\n%s", out)
+	}
+	if out, code := runBin(t, installedBin, t.TempDir(), env, "update"); code != 0 || !strings.Contains(out, "up to date") || !strings.Contains(out, "Error: Claude Code:") {
+		t.Fatalf("up to date: exit %d:\n%s", code, out)
+	}
+}
+
+// Agents often run v2 in a sandbox that can't write its settings; setup must not start on every command there.
+func TestNoSetupWhereSettingsCantBeWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 0555")
+	}
+	buildReleases(t)
+	fakeBin := filepath.Join(t.TempDir(), "bin")
+	logPath := filepath.Join(t.TempDir(), "claude.log")
+	put(t, filepath.Dir(logPath), filepath.Base(logPath), "")
+	writeFakeClaude(t, fakeBin)
+	home := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o755))
+	settings := filepath.Join(home, ".config")
+	if runtime.GOOS == "darwin" {
+		settings = filepath.Join(home, "Library", "Application Support")
+	}
+	must(t, os.MkdirAll(settings, 0o755))
+	must(t, os.Chmod(settings, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(settings, 0o755) })
+	env := setupEnv(home, "V2_SERVER="+startSite(t).url, "PATH="+fakeBin+string(os.PathListSeparator)+pathWithoutAgentCLIs(), "FAKE_CLAUDE_LOG="+logPath)
+	for range 2 {
+		if out, _ := runBin(t, newBin, home, env, "guide"); strings.Contains(out, "Claude Code") || read(t, logPath) != "" {
+			t.Fatalf("calls %q:\n%s", read(t, logPath), out)
+		}
 	}
 }

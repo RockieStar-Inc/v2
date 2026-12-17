@@ -36,6 +36,9 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			if cmd.Name() != "update" {
 				notifyUpdate()
 			}
+			if cmd.Name() != "update" && cmd.Name() != "setup" {
+				setUpNewVersion()
+			}
 		},
 	}
 
