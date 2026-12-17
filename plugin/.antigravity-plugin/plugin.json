@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "v2",
   "displayName": "v2",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Version control for video. Your agent saves every version of a video it makes or edits with v2 and v2.video.",
   "suggestedPrompts": [
     "Sign in to v2"
