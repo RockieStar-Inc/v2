@@ -36,7 +36,7 @@ Each feature file starts with an H1 and one paragraph on what the user sees, the
 - [Restore a version](./restore.md): `v2 restore vN` brings files back byte for byte as a new version, and reads across a release binary.
 - [Push and clone](./push-and-clone.md): sign in, upload versions, and download them again. Needs a non-production backend.
 - [Folders on v2.video](./folders.md): list the account's folders, file the pushed video in one by name, take it out, or push into one. Needs a non-production backend.
-- [People and review](./people.md): add collaborators and clients, send versions for review, list and remove people, make the video public or private, and read others' comments. Needs a backend with the feature.
+- [People and review](./people.md): add collaborators and clients, send versions for review, list and remove people, make the video public, unlisted or private, and read others' comments. Needs a backend with the feature.
 - [Branches](./branches.md): `v2 branch`, `switch`, `sync`, `propose` and `merge` (review, then `--yes`), offline and with a collaborator on a backend, and a release binary on a video with branches.
 - [Set up coding agents](./setup.md): `v2 setup`, plugin failures, and the setup a new version runs on its first command.
 

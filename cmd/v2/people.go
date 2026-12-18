@@ -107,7 +107,7 @@ func runPeopleRemove(dir string, emails []string) error {
 		case !r.Removed:
 			fmt.Printf("%s wasn't on this project\n", r.Email)
 		case r.Public:
-			fmt.Printf("removed %s: they can't comment anymore, though anyone can watch it while it's public; their comments stay\n", r.Email)
+			fmt.Printf("removed %s: they can't comment anymore, though anyone with the link can still watch it; their comments stay\n", r.Email)
 		default:
 			fmt.Printf("removed %s: they can't open it anymore, and their comments stay\n", r.Email)
 		}

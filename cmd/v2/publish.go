@@ -36,9 +36,12 @@ func runVisibility(dir, visibility string) error {
 	link := l.Site + out.URL
 	switch {
 	case visibility == "public" && out.Changed:
-		fmt.Printf("public: anyone with the link can watch it: %s\n", link)
-	case visibility == "public":
-		fmt.Printf("already public: %s\n", link)
+		fmt.Printf("public: anyone can watch it, and it shows on your profile, in feeds and in search: %s\n", link)
+		fmt.Println("To share it with only people who have the link, run v2 publish --unlisted.")
+	case visibility == "unlisted" && out.Changed:
+		fmt.Printf("unlisted: anyone with the link can watch it. It isn't on your profile, in feeds or in search: %s\n", link)
+	case visibility != "private":
+		fmt.Printf("already %s: %s\n", visibility, link)
 	case out.Changed:
 		fmt.Printf("private: only you and the people you added can watch it now. Links you shared stop working: %s\n", link)
 	default:

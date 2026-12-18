@@ -37,10 +37,12 @@ func TestPeopleAndReview(t *testing.T) {
 	if out := mustRun(t, proj, env, "people", "remove", "zed@example.com"); !strings.Contains(out, "zed@example.com wasn't on this project") {
 		t.Fatalf("removing someone never added: %s", out)
 	}
-	mustRun(t, proj, env, "publish")
-	mustRun(t, proj, env, "people", "add", "dee@example.com")
-	if out := mustRun(t, proj, env, "people", "remove", "dee@example.com"); !strings.Contains(out, "they can't comment anymore, though anyone can watch it while it's public") || strings.Contains(out, "can't open it") {
-		t.Fatalf("removing someone from a public video: %s", out)
+	for _, publish := range [][]string{{"publish"}, {"publish", "--unlisted"}} {
+		mustRun(t, proj, env, publish...)
+		mustRun(t, proj, env, "people", "add", "dee@example.com")
+		if out := mustRun(t, proj, env, "people", "remove", "dee@example.com"); !strings.Contains(out, "they can't comment anymore, though anyone with the link can still watch it") || strings.Contains(out, "can't open it") {
+			t.Fatalf("removing someone after %v: %s", publish, out)
+		}
 	}
 	mustRun(t, proj, env, "unpublish")
 	if out, code := v2(t, proj, env, "people", "add", "not-an-email"); code != 1 || !strings.Contains(out, "isn't an email address") {

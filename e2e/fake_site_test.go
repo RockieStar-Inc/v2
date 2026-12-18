@@ -334,6 +334,10 @@ func (f *fakeSite) call(w http.ResponseWriter, fn string, args map[string]any) {
 		reply(w, nil)
 	case "cli:setVisibility":
 		id, want := args["videoId"].(string), args["visibility"].(string)
+		if want != "private" && want != "unlisted" && want != "public" {
+			send(w, map[string]any{"status": "error", "errorMessage": "ArgumentValidationError: Value does not match validator."})
+			return
+		}
 		before := f.visibility[id]
 		if before == "" {
 			before = "private"
@@ -994,10 +998,11 @@ func (f *fakeSite) peopleCall(w http.ResponseWriter, fn string, args map[string]
 		reply(w, map[string]any{"results": results, "url": "/v/demo"})
 	case "cli:removePeople":
 		results := []map[string]any{}
+		v := f.visibility[args["videoId"].(string)]
 		for _, e := range emails {
 			_, had := f.people[e]
 			delete(f.people, e)
-			results = append(results, map[string]any{"email": e, "removed": had, "public": f.visibility[args["videoId"].(string)] == "public"})
+			results = append(results, map[string]any{"email": e, "removed": had, "public": v == "public" || v == "unlisted"})
 		}
 		reply(w, results)
 	case "cli:sendForReview":

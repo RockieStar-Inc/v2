@@ -709,18 +709,46 @@ func TestPublishAndUnpublish(t *testing.T) {
 	mustRun(t, proj, env, "login")
 	mustRun(t, proj, env, "push")
 	link := "https://site.test/v/demo"
-	for _, step := range []struct{ cmd, want, state string }{
-		{"publish", "public: anyone with the link can watch it: " + link, "public"},
-		{"publish", "already public: " + link, "public"},
-		{"unpublish", "private: only you and the people you added can watch it now", "private"},
-		{"unpublish", "already private: " + link, "private"},
+	public := "public: anyone can watch it, and it shows on your profile, in feeds and in search: " + link + "\nTo share it with only people who have the link, run v2 publish --unlisted."
+	unlisted := "unlisted: anyone with the link can watch it. It isn't on your profile, in feeds or in search: " + link
+	private := "private: only you and the people you added can watch it now. Links you shared stop working: " + link
+	for _, step := range []struct {
+		args        []string
+		want, state string
+	}{
+		{[]string{"publish"}, public, "public"},
+		{[]string{"publish"}, "already public: " + link, "public"},
+		{[]string{"publish", "--unlisted"}, unlisted, "unlisted"},
+		{[]string{"publish", "--unlisted"}, "already unlisted: " + link, "unlisted"},
+		{[]string{"publish"}, public, "public"},
+		{[]string{"unpublish"}, private, "private"},
+		{[]string{"unpublish"}, "already private: " + link, "private"},
+		{[]string{"publish", "--unlisted"}, unlisted, "unlisted"},
+		{[]string{"unpublish"}, private, "private"},
 	} {
-		out, code := v2(t, proj, env, step.cmd)
+		out, code := v2(t, proj, env, step.args...)
 		site.mu.Lock()
 		state := site.visibility["vid1"]
 		site.mu.Unlock()
-		if code != 0 || !strings.Contains(out, step.want) || state != step.state {
-			t.Fatalf("%s: exit %d, site has %q: %s", step.cmd, code, state, out)
+		if code != 0 || strings.TrimSpace(out) != step.want || state != step.state {
+			t.Fatalf("%v: exit %d, site has %q: %s", step.args, code, state, out)
+		}
+	}
+	old := os.Getenv("V2_OLD_BIN")
+	if old == "" {
+		return
+	}
+	if help, _ := runBin(t, old, proj, env, "publish", "--help"); strings.Contains(help, "unknown command") {
+		return // releases before v0.11 have no publish
+	}
+	for cmd, want := range map[string]string{"publish": "public", "unpublish": "private"} {
+		mustRun(t, proj, env, "publish", "--unlisted")
+		out, code := runBin(t, old, proj, env, cmd)
+		site.mu.Lock()
+		state := site.visibility["vid1"]
+		site.mu.Unlock()
+		if code != 0 || state != want {
+			t.Fatalf("old %s on an unlisted video: exit %d, site has %q: %s", cmd, code, state, out)
 		}
 	}
 }

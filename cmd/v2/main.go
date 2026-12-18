@@ -93,12 +93,7 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			RunE:  func(*cobra.Command, []string) error { return runLogout() },
 		},
 		pushCmd(),
-		&cobra.Command{
-			Use:   "publish",
-			Short: "Make this project public on v2.video, so anyone with its link can watch it",
-			Args:  cobra.NoArgs,
-			RunE:  func(*cobra.Command, []string) error { return runVisibility(".", "public") },
-		},
+		publishCmd(),
 		&cobra.Command{
 			Use:   "unpublish",
 			Short: "Make this project private again: only you and the people you added can watch it",
@@ -181,6 +176,23 @@ func syncCmd() *cobra.Command {
 	}
 	c.Flags().StringArrayVar(&keep, "keep", nil, "keep `<file>` (repeatable); see the three uses in the examples above")
 	c.Flags().BoolVar(&undo, "undo", false, "go back to before a sync that is under way or was stopped")
+	return c
+}
+
+func publishCmd() *cobra.Command {
+	var unlisted bool
+	c := &cobra.Command{
+		Use:   "publish",
+		Short: "Make this project public on v2.video: anyone can watch it, and it shows on your profile, in feeds and in search",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			if unlisted {
+				return runVisibility(".", "unlisted")
+			}
+			return runVisibility(".", "public")
+		},
+	}
+	c.Flags().BoolVar(&unlisted, "unlisted", false, "anyone with the link can watch it, and it isn't on your profile, in feeds or in search")
 	return c
 }
 
