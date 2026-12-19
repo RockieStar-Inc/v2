@@ -9,6 +9,24 @@ import (
 	"github.com/agentnativeinc/v2/internal/gitx"
 )
 
+// logEntry is one version as `v2 log` shows it, and as `v2 log --json` prints it.
+type logEntry struct {
+	Version    string            `json:"version"` // its tag on the branch: "v3"
+	Name       string            `json:"name"`    // as v2 names it to people: "V3" on main, "new-intro v3" on a branch
+	Message    string            `json:"message"`
+	SavedAt    string            `json:"saved_at"`
+	Prompts    []string          `json:"prompts"`
+	Model      string            `json:"model,omitempty"`
+	Changes    []change          `json:"changes"`
+	Recipe     []string          `json:"recipe"` // text files changed since the version before: "M src/Video.tsx"
+	Assets     []string          `json:"assets"` // media added, changed or removed: "+ out/final.mp4"
+	Assemble   string            `json:"assemble,omitempty"`
+	Render     string            `json:"render,omitempty"`
+	MergedFrom string            `json:"merged_from,omitempty"`
+	Archived   string            `json:"archived,omitempty"` // the folder `v2 archive add` copied in
+	Meta       map[string]string `json:"meta"`
+}
+
 // runLog prints every version, newest first: its title, the prompts and model, what changed,
 // which recipe files changed and which binaries were added, changed or removed.
 func runLog(dir string) error {
@@ -26,17 +44,26 @@ func runLog(dir string) error {
 	if fork := branchConfig(dir, branch, "fork"); branch != "main" && fork != "" {
 		start = "refs/tags/v" + fork
 	}
+	entries := []logEntry{}
 	for i, v := range slices.Backward(versions) {
-		if i < len(versions)-1 {
-			fmt.Println()
-		}
 		prev := start
 		if i > 0 {
 			prev = refs + versions[i-1]
 		}
-		if err := printVersion(dir, versionName(branch, v), refs+v, prev); err != nil {
+		e, err := versionEntry(dir, versionName(branch, v), v, refs+v, prev)
+		if err != nil {
 			return err
 		}
+		entries = append(entries, e)
+	}
+	if done, err := emit(map[string]any{"branch": branch, "versions": entries}); done || err != nil {
+		return err
+	}
+	for i, e := range entries {
+		if i > 0 {
+			fmt.Println()
+		}
+		printEntry(e)
 	}
 	if branch != "main" {
 		if len(versions) > 0 {
@@ -56,48 +83,70 @@ func runLog(dir string) error {
 	return nil
 }
 
-// printVersion prints the version at rev as name, and its media changes since prev ("" for the first
-// version: everything is added).
-func printVersion(dir, name, rev, prev string) error {
+// versionEntry reads the version v at rev, named name, and its media changes since prev ("" for the
+// first version: everything is added).
+func versionEntry(dir, name, v, rev, prev string) (logEntry, error) {
 	info, err := commitAt(dir, rev)
 	if err != nil {
-		return err
+		return logEntry{}, err
 	}
 	recipe, err := recipeChanges(dir, rev, prev)
 	if err != nil {
-		return err
+		return logEntry{}, err
 	}
 	now, err := assetsAt(dir, rev)
 	if err != nil {
-		return err
+		return logEntry{}, err
 	}
 	before := map[string]asset{}
 	if prev != "" {
 		if before, err = assetsAt(dir, prev); err != nil {
-			return err
+			return logEntry{}, err
 		}
 	}
-	by := ""
+	e := logEntry{
+		Version: v, Name: name, Message: info.Message, SavedAt: info.SavedAt, Prompts: info.Prompts, Model: info.Model,
+		Changes: info.Changes, Recipe: recipe, Assets: assetChanges(before, now), Assemble: info.Assemble, Render: info.Render, Archived: info.Archived, Meta: info.Meta,
+	}
 	if info.From != nil {
-		by = "  (merged from " + info.From.name() + ")"
+		e.MergedFrom = info.From.name()
 	}
-	fmt.Printf("%s  %s  %s%s\n", name, savedTime(info.SavedAt), info.Message, by)
-	if len(info.Prompts) > 0 {
-		fmt.Printf("    prompts:  \"%s\"\n", strings.Join(info.Prompts, `" ; "`))
+	// Lists are [], never null, so a reader of the JSON needs no null check.
+	e.Prompts, e.Changes, e.Recipe, e.Assets = nonNil(e.Prompts), nonNil(e.Changes), nonNil(e.Recipe), nonNil(e.Assets)
+	if e.Meta == nil {
+		e.Meta = map[string]string{}
 	}
-	if info.Model != "" {
-		fmt.Printf("    model:    %s\n", info.Model)
+	return e, nil
+}
+
+// printEntry prints a version as `v2 log` shows it.
+func printEntry(e logEntry) {
+	by := ""
+	if e.MergedFrom != "" {
+		by = "  (merged from " + e.MergedFrom + ")"
 	}
-	fmt.Printf("    changes:  %s\n", describe(info.Changes))
-	fmt.Printf("    recipe:   %s\n", orNone(recipe))
-	fmt.Printf("    assets:   %s\n", orNone(assetChanges(before, now)))
-	if info.Assemble != "" {
-		fmt.Printf("    assemble: %s\n", info.Assemble)
+	fmt.Printf("%s  %s  %s%s\n", e.Name, savedTime(e.SavedAt), e.Message, by)
+	if len(e.Prompts) > 0 {
+		fmt.Printf("    prompts:  \"%s\"\n", strings.Join(e.Prompts, `" ; "`))
 	}
-	if info.Render != "" {
-		fmt.Printf("    render:   %s\n", info.Render)
+	if e.Model != "" {
+		fmt.Printf("    model:    %s\n", e.Model)
 	}
-	return nil
+	fmt.Printf("    changes:  %s\n", describe(e.Changes))
+	fmt.Printf("    recipe:   %s\n", orNone(e.Recipe))
+	fmt.Printf("    assets:   %s\n", orNone(e.Assets))
+	if e.Assemble != "" {
+		fmt.Printf("    assemble: %s\n", e.Assemble)
+	}
+	if e.Render != "" {
+		fmt.Printf("    render:   %s\n", e.Render)
+	}
+	if e.Archived != "" {
+		fmt.Printf("    archived: %s\n", e.Archived)
+	}
+	for _, k := range slices.Sorted(maps.Keys(e.Meta)) {
+		fmt.Printf("    meta:     %s=%s\n", k, e.Meta[k])
+	}
 }
 
 // savedTime is a version's saved_at as log shows it: "2026-12-05 10:04:00 UTC".
@@ -150,4 +199,12 @@ func orNone(lines []string) string {
 		return "(none)"
 	}
 	return strings.Join(lines, ", ")
+}
+
+// nonNil is s, or an empty list for nil, so JSON shows [] instead of null.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
 }

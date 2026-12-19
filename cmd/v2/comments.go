@@ -218,9 +218,12 @@ func runComments(dir string) error {
 	}
 	branch := currentBranch(dir)
 	open := slices.DeleteFunc(cs, func(c comment) bool { return c.DoneIn != "" || !c.on(branch) })
-	site, err := siteComments(dir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: couldn't read comments from v2.video, so this list may be short: %v\n", err)
+	site, siteErr := siteComments(dir)
+	if done, err := emit(commentsJSON(dir, open, site, siteErr)); done || err != nil {
+		return err
+	}
+	if siteErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: couldn't read comments from v2.video, so this list may be short: %v\n", siteErr)
 	}
 	if len(open)+len(site) == 0 {
 		fmt.Println("no open comments")
@@ -265,4 +268,48 @@ func runComments(dir string) error {
 		fmt.Println("\nAfter saving, run `v2 push`: that closes these on v2.video.")
 	}
 	return nil
+}
+
+// commentView is one open comment in `v2 comments --json`: Source is "local" for one left on the
+// `v2 diff` page, "site" for one left on v2.video.
+type commentView struct {
+	ID      string      `json:"id"`
+	Source  string      `json:"source"`
+	Version string      `json:"version"`
+	At      float64     `json:"at"`
+	Text    string      `json:"text"`
+	Drawing string      `json:"drawing,omitempty"` // the frame with the user's marks: a PNG's full path
+	Author  string      `json:"author,omitempty"`
+	Mine    bool        `json:"mine"` // left by the signed-in user; always true for local ones
+	Replies []replyView `json:"replies"`
+}
+
+type replyView struct {
+	Author string `json:"author"`
+	Text   string `json:"text"`
+	Mine   bool   `json:"mine"`
+}
+
+// commentsJSON is `v2 comments --json`'s result. site_error says why v2.video's comments are missing.
+func commentsJSON(dir string, open []comment, site []siteComment, siteErr error) map[string]any {
+	views := make([]commentView, 0, len(open)+len(site))
+	for _, c := range open {
+		v := commentView{ID: c.ID, Source: "local", Version: c.Version, At: c.At, Text: c.Text, Mine: true, Replies: []replyView{}}
+		if c.Drawing != "" {
+			v.Drawing = filepath.Join(commentsDir(dir), c.Drawing)
+		}
+		views = append(views, v)
+	}
+	for _, c := range site {
+		v := commentView{ID: c.ID, Source: "site", Version: c.Version, At: c.At, Text: c.Text, Author: c.Author, Mine: c.Mine, Replies: []replyView{}}
+		for _, r := range c.Replies {
+			v.Replies = append(v.Replies, replyView{Author: r.Author, Text: r.Text, Mine: r.Mine})
+		}
+		views = append(views, v)
+	}
+	result := map[string]any{"comments": views}
+	if siteErr != nil {
+		result["site_error"] = siteErr.Error()
+	}
+	return result
 }

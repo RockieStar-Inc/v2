@@ -2,14 +2,17 @@
 package gitx
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -181,3 +184,65 @@ var directoryMissesNested = sync.OnceValue(func() bool {
 	}
 	return major < 2 || major == 2 && minor < 32
 })
+
+// Blobs streams the git objects oids, in order, through one `git cat-file --batch`, and calls each
+// with the bytes of each one exactly as stored.
+func Blobs(dir string, oids []string, each func(i int, data []byte) error) error {
+	if len(oids) == 0 {
+		return nil
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return errNoGit()
+	}
+	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), OwnVar+"=1")
+	cmd.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	r := bufio.NewReader(out)
+	readErr := readBatch(r, oids, each)
+	if readErr != nil {
+		_, _ = io.Copy(io.Discard, r)
+	}
+	if err := cmd.Wait(); err != nil && readErr == nil {
+		return fmt.Errorf("git cat-file: %s", strings.TrimSpace(stderr.String()))
+	}
+	return readErr
+}
+
+// readBatch reads `git cat-file --batch` answers for oids: "<oid> <type> <size>\n<bytes>\n" each.
+func readBatch(r *bufio.Reader, oids []string, each func(i int, data []byte) error) error {
+	for i, oid := range oids {
+		header, err := r.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("git cat-file: %w", err)
+		}
+		fields := strings.Fields(header)
+		if len(fields) != 3 || fields[0] != oid {
+			return fmt.Errorf("git cat-file: no object %s (%s)", oid, strings.TrimSpace(header))
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil {
+			return fmt.Errorf("git cat-file: bad size in %q", strings.TrimSpace(header))
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return fmt.Errorf("git cat-file: %w", err)
+		}
+		if _, err := r.Discard(1); err != nil { // the newline after the bytes
+			return fmt.Errorf("git cat-file: %w", err)
+		}
+		if err := each(i, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}

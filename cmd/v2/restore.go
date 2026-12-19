@@ -13,6 +13,16 @@ import (
 	"github.com/agentnativeinc/v2/internal/walk"
 )
 
+// restoreResult is `v2 restore --json`'s result. Version is the new version that holds the restored
+// files, or empty when the folder already was in that state.
+type restoreResult struct {
+	Restored string `json:"restored"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	NewName  string `json:"new_name"`
+	Branch   string `json:"branch"`
+}
+
 // runRestore brings the folder back to version v exactly, then saves that as a new version.
 // It refuses to run while there are unsaved changes.
 // History only moves forward: every version stays restorable.
@@ -27,7 +37,7 @@ func runRestore(dir, v string) error {
 	}
 	rev := versionRefs(dir) + v
 	if !slices.Contains(versions, v) {
-		return fmt.Errorf("no version %s; run `v2 log` to see versions", v)
+		return codedError{code: "not_found", err: fmt.Errorf("no version %s; run `v2 log` to see versions", v)}
 	}
 	if err := refuseMain(dir, "restored"); err != nil {
 		return err
@@ -74,6 +84,13 @@ func runRestore(dir, v string) error {
 		return err
 	}
 	branch := currentBranch(dir)
+	result := restoreResult{Restored: v, Name: versionName(branch, v), Version: newVersion, Branch: branch}
+	if newVersion != "" {
+		result.NewName = versionName(branch, newVersion)
+	}
+	if done, err := emit(result); done || err != nil {
+		return err
+	}
 	if newVersion == "" {
 		fmt.Printf("already at %s's state; nothing to restore\n", versionName(branch, v))
 	} else {

@@ -63,6 +63,17 @@ If `v2 push` still says the user is not signed in, for example when an old token
 
 Run `v2 init`, `v2 save`, and `v2 push` as separate single commands. Never chain them with `&&`, `;`, or `|`, and never prefix them with `cd`, environment variables, or wrappers. Type `v2`, not a full path, whenever it is on PATH. Prefix approval rules only match a standalone `v2` command.
 
+## Archive mode
+
+When the user or an app asks to keep old copies of a folder that lives elsewhere, such as an app's project bundle or its review revisions, use an archive folder outside that folder, never inside it:
+
+- `v2 archive add <src-dir> --folder <archive> --as <name> -m "<title>" --meta id=<id> --json` copies the folder in and saves it as a new version. Running it again with the same `id` returns the existing version.
+- `v2 export <vN> <new-folder> --folder <archive> --path <name> --json`, or `v2 export --meta id=<id> ...`, writes a copy into a new folder and leaves the archive as it is.
+- `cd <archive> && v2 log --json` lists the versions with their `meta`.
+- Add `--offline`, or set `V2_OFFLINE=1`, when nothing may use the network. In archive mode, do not run `v2 push` unless the user asks.
+
+`v2 guide` and docs/archive.md in the v2 repository give the JSON schemas.
+
 ## 7. Handle blocks, declines, and updates
 
 - **Sandbox or network block.** `v2 init` and `v2 save` write `.git/`, and `v2 push` uses the network. If a command fails with "Operation not permitted", "read-only", or a network error, rerun the exact same command and request permission outside the sandbox. Never point `GIT_DIR` outside the project, and never treat a sandbox block as permission to skip v2. Only the user's "no" skips v2.

@@ -58,6 +58,25 @@ func runSave(dir string, in saveInput) (string, error) {
 	return saveVersion(dir, in)
 }
 
+// savedResult is `v2 save --json`'s result. Saved is false, and Version empty, when no file changed.
+type savedResult struct {
+	Saved   bool   `json:"saved"`
+	Version string `json:"version"`
+	Name    string `json:"name"`
+	Branch  string `json:"branch"`
+}
+
+func savedJSON(dir, version string) savedResult {
+	if found, err := findProject(dir); err == nil {
+		dir = found
+	}
+	r := savedResult{Saved: version != "", Version: version, Branch: currentBranch(dir)}
+	if version != "" {
+		r.Name = versionName(r.Branch, version)
+	}
+	return r
+}
+
 type saveInput struct {
 	message  string
 	prompts  []string
@@ -70,6 +89,11 @@ type saveInput struct {
 	// its tag, because tag numbers must equal the site's; what was uploaded isn't re-judged.
 	replay  bool
 	savedAt string
+	// always makes a version even when no file changed: `v2 archive add` gives every add its own
+	// version, so its --meta id always finds one.
+	always   bool
+	meta     map[string]string
+	archived string // the folder `v2 archive add` copied in
 }
 
 func saveVersion(dir string, in saveInput) (string, error) {
@@ -89,14 +113,9 @@ func saveVersion(dir string, in saveInput) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if !in.replay {
-		if err := checkSources(in.changes, files); err != nil {
-			return "", err
-		}
-		if notes, err = checkLayout(files); err != nil {
-			return "", err
-		}
+	notes, err := checkFiles(in, cfg, files)
+	if err != nil {
+		return "", err
 	}
 	if len(notes) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: saved, but %d place(s) are outside the project layout:\n%s\nMove them when you can (and update any code that points at them)\n", len(notes), strings.Join(notes, "\n"))
@@ -130,7 +149,7 @@ func saveVersion(dir string, in saveInput) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if status == "" && !in.replay && !unversioned(dir) {
+	if status == "" && !in.replay && !in.always && !unversioned(dir) {
 		return "", nothingChanged(dir, in, cfg, assets)
 	}
 
@@ -155,6 +174,8 @@ func saveVersion(dir string, in saveInput) (string, error) {
 		Assemble: assemble,
 		Render:   render,
 		SavedAt:  cmp.Or(in.savedAt, time.Now().UTC().Format(time.RFC3339)),
+		Meta:     in.meta,
+		Archived: in.archived,
 	}
 	if err := writeJSON(filepath.Join(dir, commitFile), info); err != nil {
 		return "", err
@@ -178,6 +199,21 @@ func saveVersion(dir string, in saveInput) (string, error) {
 	fmt.Printf("saved %s (%d files, %d binaries)\n", versionName(currentBranch(dir), version), len(files), len(assets))
 	tellToPush(dir)
 	return version, nil
+}
+
+// checkFiles holds what a save found to --change's files and the project layout, and returns notes
+// on what is out of place. A replayed version isn't judged again, and an archive folder has no layout.
+func checkFiles(in saveInput, cfg config, files []walk.File) ([]string, error) {
+	if in.replay {
+		return nil, nil
+	}
+	if err := checkSources(in.changes, files); err != nil {
+		return nil, err
+	}
+	if cfg.Layout == layoutArchive {
+		return nil, nil
+	}
+	return checkLayout(files)
 }
 
 // saveCommit is the git command that commits version. A save stopped after its commit and before its
