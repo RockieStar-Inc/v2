@@ -28,6 +28,24 @@ func errNoGit() error {
 	return errors.New("v2 needs git, but it isn't installed. " + platform.InstallHint("git"))
 }
 
+// hooksOff is set by NoHooks.
+var hooksOff bool
+
+// NoHooks makes every later git run skip the folder's hooks and any global core.hooksPath: a hook
+// is a program of its own, which can reach the network. v2 calls it once, before running git, when it
+// must make no network call.
+func NoHooks() { hooksOff = true }
+
+// prefix is what goes before args on every git run.
+func prefix(args []string) []string {
+	p := []string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"}
+	// Reading the setting itself still answers what the folder has.
+	if hooksOff && (len(args) == 0 || args[0] != "config") {
+		p = append(p, "-c", "core.hooksPath="+os.DevNull)
+	}
+	return p
+}
+
 // Run runs git with args inside dir and returns its stdout.
 // On failure the error carries git's own message, prefixed with the subcommand.
 func Run(dir string, args ...string) (string, error) {
@@ -41,7 +59,7 @@ func RunInput(dir, input string, args ...string) (string, error) {
 	}
 	// Housekeeping after fetch or commit runs in the foreground, so no git outlives v2 and writes into a folder
 	// v2 renames or deletes next (a clone's .part).
-	cmd := exec.Command("git", append([]string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"}, args...)...)
+	cmd := exec.Command("git", append(prefix(args), args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), OwnVar+"=1")
 	cmd.Stdin = strings.NewReader(input)
@@ -194,7 +212,7 @@ func Blobs(dir string, oids []string, each func(i int, data []byte) error) error
 	if _, err := exec.LookPath("git"); err != nil {
 		return errNoGit()
 	}
-	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd := exec.Command("git", append(prefix(nil), "cat-file", "--batch")...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), OwnVar+"=1")
 	cmd.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")

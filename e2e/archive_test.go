@@ -13,11 +13,11 @@ import (
 
 // runSplit runs v2 in dir and returns stdout and stderr apart, and the exit code: --json's object
 // must be all of stdout.
-func runSplit(t *testing.T, dir string, env []string, args ...string) (string, string, int) {
+func runSplit(t *testing.T, dir string, args ...string) (string, string, int) {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(append(os.Environ(), gitIdentity...), env...)
+	cmd.Env = append(os.Environ(), gitIdentity...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	_ = cmd.Run()
@@ -28,7 +28,7 @@ func runSplit(t *testing.T, dir string, env []string, args ...string) (string, s
 // and decodes it into out.
 func jsonRun(t *testing.T, dir string, want int, out any, args ...string) {
 	t.Helper()
-	stdout, stderr, code := runSplit(t, dir, nil, append(args, "--json")...)
+	stdout, stderr, code := runSplit(t, dir, append(args, "--json")...)
 	if code != want {
 		t.Fatalf("%v: exit %d, want %d\nstdout: %s\nstderr: %s", args, code, want, stdout, stderr)
 	}
@@ -214,7 +214,7 @@ func TestArchiveAddAndExportRoundTrip(t *testing.T) {
 // jsonRunLoose is jsonRun for a result read only in part.
 func jsonRunLoose(t *testing.T, dir string, out any, args ...string) {
 	t.Helper()
-	stdout, stderr, code := runSplit(t, dir, nil, append(args, "--json")...)
+	stdout, stderr, code := runSplit(t, dir, append(args, "--json")...)
 	if code != 0 {
 		t.Fatalf("%v: exit %d: %s%s", args, code, stdout, stderr)
 	}

@@ -38,6 +38,9 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			if offline() {
 				return goOffline(cmd) // no update check and no setup refresh: both use the network
 			}
+			if cmd.Annotations[localAnnotation] != "" {
+				return nil
+			}
 			if cmd.Name() != "update" {
 				notifyUpdate()
 			}
@@ -66,12 +69,12 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 		importCmd(),
 		saveCmd(),
 		diffCmd(),
-		withJSON(&cobra.Command{
+		withJSON(local(&cobra.Command{
 			Use:   "log",
 			Short: "List saved versions, newest first",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runLog(".") },
-		}),
+		})),
 		withJSON(&cobra.Command{
 			Use:   "comments",
 			Short: "List open comments from the v2 diff page and v2.video",
@@ -106,12 +109,12 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			RunE:  func(_ *cobra.Command, args []string) error { return runReview(".", args) },
 		}),
 		remote(foldersCmd()),
-		withJSON(&cobra.Command{
+		withJSON(local(&cobra.Command{
 			Use:   "restore <vN>",
 			Short: "Bring the folder back to version N of the branch it is on exactly (saved as a new version)",
 			Args:  cobra.ExactArgs(1),
 			RunE:  func(_ *cobra.Command, args []string) error { return runRestore(".", args[0]) },
-		}),
+		})),
 		archiveCmd(),
 		exportCmd(),
 		remote(syncCmd()),
@@ -141,6 +144,8 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			RunE:  func(*cobra.Command, []string) error { return runUpdate() },
 		}),
 	)
+
+	usageArgs(root)
 
 	// Execute only returns the error; without this the process exits 0 and agents think it worked.
 	if err := root.Execute(); err != nil {
@@ -356,4 +361,19 @@ func initCmd() *cobra.Command {
 	}
 	c.Flags().StringVar(&layout, "layout", layoutVideo, "\"archive\" for a plain archive folder: no project layout, every binary in the store, every text file in git (docs/archive.md)")
 	return c
+}
+
+// usageArgs makes an argument count that doesn't fit, in c or any command under it, a "usage" error.
+func usageArgs(c *cobra.Command) {
+	if args := c.Args; args != nil {
+		c.Args = func(cmd *cobra.Command, given []string) error {
+			if err := args(cmd, given); err != nil {
+				return codedError{code: "usage", err: err}
+			}
+			return nil
+		}
+	}
+	for _, sub := range c.Commands() {
+		usageArgs(sub)
+	}
 }
