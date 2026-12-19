@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/agentnativeinc/v2/internal/gitx"
 	"github.com/spf13/cobra"
 )
 
@@ -47,12 +48,26 @@ func (noNetwork) RoundTrip(*http.Request) (*http.Response, error) { return nil, 
 // It refuses a command that does nothing without the network.
 func goOffline(cmd *cobra.Command) error {
 	http.DefaultTransport = noNetwork{}
+	gitx.NoHooks() // git runs no hook: a hook is a program of its own, which can reach the network
 	for c := cmd; c != nil; c = c.Parent() {
 		if c.Annotations[remoteAnnotation] != "" {
 			return codedError{code: "offline", err: fmt.Errorf("`%s` needs the network: %w", cmd.CommandPath(), errOffline)}
 		}
 	}
 	return nil
+}
+
+// localAnnotation marks a command that reads and writes only this computer's folders, so it skips
+// the update check and the setup refresh before it runs.
+const localAnnotation = "v2.local"
+
+// local marks c as a command that uses no network.
+func local(c *cobra.Command) *cobra.Command {
+	if c.Annotations == nil {
+		c.Annotations = map[string]string{}
+	}
+	c.Annotations[localAnnotation] = "true"
+	return c
 }
 
 // remote marks c as a command that does nothing without the network.

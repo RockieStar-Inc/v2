@@ -138,6 +138,9 @@ func saveVersion(dir string, in saveInput) (string, error) {
 	if err := writeExclude(dir, slices.Collect(maps.Keys(assets))); err != nil {
 		return "", err
 	}
+	if err := untrackMedia(dir, assets); err != nil {
+		return "", err
+	}
 
 	if _, err := gitx.Run(dir, "add", "-A"); err != nil {
 		return "", err
@@ -214,6 +217,28 @@ func checkFiles(in saveInput, cfg config, files []walk.File) ([]string, error) {
 		return nil, nil
 	}
 	return checkLayout(files)
+}
+
+// untrackMedia drops from git's index each path that is media now. A file git tracked as text that
+// became binary is in the store from now on; .gitignore alone doesn't stop git tracking what it
+// already tracks, so git would keep a second copy. The file stays in the folder.
+func untrackMedia(dir string, assets map[string]asset) error {
+	tracked, err := gitx.Run(dir, "ls-files", "-z")
+	if err != nil {
+		return err
+	}
+	var drop []string
+	for _, p := range gitx.SplitZ(tracked) {
+		if _, ok := assets[p]; ok {
+			drop = append(drop, p)
+		}
+	}
+	for batch := range slices.Chunk(drop, 500) {
+		if _, err := gitx.Run(dir, append([]string{"--literal-pathspecs", "rm", "-q", "--cached", "--"}, batch...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // saveCommit is the git command that commits version. A save stopped after its commit and before its

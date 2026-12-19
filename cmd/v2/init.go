@@ -5,8 +5,10 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/agentnativeinc/v2/internal/gitx"
@@ -131,7 +133,7 @@ func keepLayout(dir, layout string) error {
 
 // setUpArchive makes dir an archive folder: git for text, the store for binaries, and none of a video
 // project's folders, rules, hooks or agent files. Git here reads no ignore file but the folder's own
-// and converts no line endings, so every file comes back byte for byte.
+// and converts no line endings, so every file comes back byte for byte, and runs no hook.
 func setUpArchive(dir string) error {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); os.IsNotExist(err) {
 		if _, err := gitx.Run(dir, "init", "-q"); err != nil {
@@ -140,7 +142,8 @@ func setUpArchive(dir string) error {
 	} else if _, err := gitx.Run(dir, "--version"); err != nil {
 		return err
 	}
-	for _, kv := range [][2]string{{"core.excludesFile", os.DevNull}, {"core.autocrlf", "false"}} {
+	// No hook runs here either: an app's archive must not run programs a global git setting names.
+	for _, kv := range [][2]string{{"core.excludesFile", os.DevNull}, {"core.autocrlf", "false"}, {"core.hooksPath", os.DevNull}} {
 		if _, err := gitx.Run(dir, "config", kv[0], kv[1]); err != nil {
 			return err
 		}
@@ -157,7 +160,12 @@ func setUpArchive(dir string) error {
 			return err
 		}
 	}
-	return writeExclude(dir, nil)
+	// Run again on a saved archive, the media it lists stay out of git.
+	assets, err := readAssets(dir)
+	if err != nil {
+		return err
+	}
+	return writeExclude(dir, slices.Collect(maps.Keys(assets)))
 }
 
 func refreshAgentsFile(dir string) error {

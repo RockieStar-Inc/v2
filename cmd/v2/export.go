@@ -7,7 +7,6 @@ package main
 import (
 	"cmp"
 	"crypto/sha1" //nolint:gosec // git names objects by sha1; this checks bytes against that name, not a secret
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/agentnativeinc/v2/internal/gitx"
@@ -34,7 +34,7 @@ func exportCmd() *cobra.Command {
 			"  v2 export --meta id=R12 /tmp/r12 --folder <archive> --path r12 --json",
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			want, err := parseMeta(meta)
+			want, err := parseMeta(meta) // a lookup: unlike archive add, nothing here is kept, so no secret check
 			if err != nil {
 				return err
 			}
@@ -60,7 +60,7 @@ func exportCmd() *cobra.Command {
 	c.Flags().StringVar(&folder, "folder", "", "the project or archive folder (default: the one you are in)")
 	c.Flags().StringVar(&sub, "path", "", "export only this folder of the version, like r12")
 	c.Flags().StringArrayVar(&meta, "meta", nil, "pick the newest version whose meta has key=value, repeatable (all must match)")
-	return withJSON(c)
+	return withJSON(local(c))
 }
 
 // exportResult is `v2 export --json`'s result.
@@ -75,6 +75,7 @@ type exportResult struct {
 	MediaFiles int               `json:"media_files"`
 	Bytes      int64             `json:"bytes"`
 	Meta       map[string]string `json:"meta"`
+	matched    bool              // something of the version is under Path, an empty folder included
 }
 
 func runExport(folder, version string, want map[string]string, dest, sub string) (exportResult, error) {
@@ -92,7 +93,7 @@ func runExport(folder, version string, want map[string]string, dest, sub string)
 			return exportResult{}, codedError{code: "usage", err: fmt.Errorf("--path %s isn't a folder inside the project", sub)}
 		}
 	}
-	destAbs, err := emptyDest(dir, dest)
+	destAbs, wasEmptyFolder, err := emptyDest(dir, dest)
 	if err != nil {
 		return exportResult{}, err
 	}
@@ -107,27 +108,44 @@ func runExport(folder, version string, want map[string]string, dest, sub string)
 		r.Meta = map[string]string{}
 	}
 
-	tmp := destAbs + ".v2tmp"
-	if err := os.RemoveAll(tmp); err != nil {
+	// The files go to a folder named for this run only, beside dest, so the move into place is a rename
+	// on one disk and nothing already there is touched.
+	if err := os.MkdirAll(filepath.Dir(destAbs), 0o755); err != nil {
 		return exportResult{}, err
 	}
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	stage, err := os.MkdirTemp(filepath.Dir(destAbs), filepath.Base(destAbs)+".*.v2tmp")
+	if err != nil {
 		return exportResult{}, err
 	}
-	if err := writeVersion(dir, rev, sub, tmp, isArchive(dir), &r); err != nil {
-		return exportResult{}, errors.Join(err, os.RemoveAll(tmp))
+	defer func() { _ = os.RemoveAll(stage) }()
+	out := filepath.Join(stage, "export")
+	if err := os.Mkdir(out, 0o755); err != nil {
+		return exportResult{}, err
 	}
-	if r.Files == 0 && sub != "" {
-		return exportResult{}, errors.Join(codedError{code: "not_found", err: fmt.Errorf("%s has nothing in %s", r.Name, sub)}, os.RemoveAll(tmp))
+	if err := writeVersion(dir, rev, sub, out, isArchive(dir), &r); err != nil {
+		return exportResult{}, err
 	}
-	// An empty dest the caller made gives way to the export; os.Remove removes only an empty folder.
-	if err := os.Remove(destAbs); err != nil && !os.IsNotExist(err) {
-		return exportResult{}, errors.Join(err, os.RemoveAll(tmp))
+	if !r.matched && sub != "" {
+		return exportResult{}, codedError{code: "not_found", err: fmt.Errorf("%s has nothing in %s", r.Name, sub)}
 	}
-	if err := os.Rename(tmp, destAbs); err != nil {
-		return exportResult{}, errors.Join(err, os.RemoveAll(tmp))
+	return r, publish(out, destAbs, dest, wasEmptyFolder)
+}
+
+// publish moves the checked export at out to dest. It never removes anything that appeared at dest
+// since it was checked: only the empty folder the caller gave, which os.Remove takes only while empty.
+func publish(out, destAbs, dest string, wasEmptyFolder bool) error {
+	taken := codedError{code: "dest_not_empty", err: fmt.Errorf("%s was filled while the export ran; nothing was exported", dest)}
+	if wasEmptyFolder {
+		if err := os.Remove(destAbs); err != nil {
+			return taken
+		}
+	} else if _, err := os.Lstat(destAbs); !os.IsNotExist(err) {
+		return taken
 	}
-	return r, nil
+	if err := os.Rename(out, destAbs); err != nil {
+		return errors.Join(taken, err)
+	}
+	return nil
 }
 
 // pickVersion is version, checked, or the newest version whose meta holds every pair in want.
@@ -153,54 +171,61 @@ func pickVersion(dir, version string, want map[string]string) (string, error) {
 }
 
 // emptyDest is dest as a full path, if it's a folder export may fill: one that doesn't exist yet, or
-// an empty one, outside the project.
-func emptyDest(dir, dest string) (string, error) {
+// an empty one (wasEmptyFolder), outside the project.
+func emptyDest(dir, dest string) (string, bool, error) {
 	abs, err := filepath.Abs(dest)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if inside(abs, dir) || inside(dir, abs) {
-		return "", codedError{code: "usage", err: fmt.Errorf("%s is inside the project folder or holds it; export to a folder outside it", dest)}
+		return "", false, codedError{code: "usage", err: fmt.Errorf("%s is inside the project folder or holds it; export to a folder outside it", dest)}
 	}
 	fi, err := os.Lstat(abs)
 	switch {
 	case os.IsNotExist(err):
-		return abs, nil
+		return abs, false, nil
 	case err != nil:
-		return "", err
+		return "", false, err
 	case !fi.IsDir():
-		return "", codedError{code: "dest_not_empty", err: fmt.Errorf("%s is a file; export to a new or empty folder", dest)}
+		return "", false, codedError{code: "dest_not_empty", err: fmt.Errorf("%s is a file; export to a new or empty folder", dest)}
 	}
 	entries, err := os.ReadDir(abs)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(entries) > 0 {
-		return "", codedError{code: "dest_not_empty", err: fmt.Errorf("%s isn't empty; export to a new or empty folder", dest)}
+		return "", false, codedError{code: "dest_not_empty", err: fmt.Errorf("%s isn't empty; export to a new or empty folder", dest)}
 	}
-	return abs, nil
+	return abs, true, nil
 }
 
 // writeVersion writes the files of rev under sub ("" for all) into out, counting them in r. v2's own
-// records stay out, and in an archive also the ignore files v2 wrote at its top.
+// records stay out, and in an archive also the ignore files v2 wrote at its top. A path that is media
+// comes from the store, even if an older save also left it in git.
 func writeVersion(dir, rev, sub, out string, archive bool, r *exportResult) error {
+	media, err := assetsAt(dir, rev)
+	if err != nil {
+		return err
+	}
 	keep := func(p string) (string, bool) {
 		if strings.HasPrefix(p, ".v2/") || walk.AppleDouble(p) || archive && (p == ".gitignore" || p == ".v2ignore") {
 			return "", false
 		}
-		if sub == "" {
-			return p, true
+		rel, ok := p, sub == ""
+		if !ok {
+			rel, ok = strings.CutPrefix(p, sub+"/")
 		}
-		return strings.CutPrefix(p, sub+"/")
+		r.matched = r.matched || ok
+		return rel, ok
 	}
-	if err := writeText(dir, rev, out, archive, keep, r); err != nil {
+	if err := writeText(dir, rev, out, archive, media, keep, r); err != nil {
 		return err
 	}
-	return writeMedia(dir, rev, out, keep, r)
+	return writeMedia(dir, out, media, keep, r)
 }
 
 // writeText writes rev's files from git that keep keeps, each checked against its git object id.
-func writeText(dir, rev, out string, archive bool, keep func(string) (string, bool), r *exportResult) error {
+func writeText(dir, rev, out string, archive bool, media map[string]asset, keep func(string) (string, bool), r *exportResult) error {
 	entries, err := lsTree(dir, rev)
 	if err != nil {
 		return err
@@ -208,8 +233,11 @@ func writeText(dir, rev, out string, archive bool, keep func(string) (string, bo
 	var texts []treeEntry
 	var oids []string
 	for _, e := range entries {
+		if _, isMedia := media[e.path]; isMedia || e.mode == "160000" {
+			continue
+		}
 		rel, ok := keep(e.path)
-		if !ok || e.mode == "160000" {
+		if !ok {
 			continue
 		}
 		if !insideProject(e.path) {
@@ -220,11 +248,17 @@ func writeText(dir, rev, out string, archive bool, keep func(string) (string, bo
 	}
 	return gitx.Blobs(dir, oids, func(i int, data []byte) error {
 		e := texts[i]
-		if got := gitObjectID(data, len(e.object)); got != e.object {
-			return fmt.Errorf("%s: git's copy is corrupted (its bytes hash to %s, not %s)", e.path, got, e.object)
+		if len(e.object) != sha1.Size*2 {
+			return fmt.Errorf("%s: export reads only git's sha1 object ids, and this one is %s", e.path, e.object)
 		}
-		target := filepath.Join(out, filepath.FromSlash(e.path))
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil || archive && path.Base(e.path) == emptyFolderMark {
+		if got := gitObjectID(data); got != e.object {
+			return fmt.Errorf("%s: git's copy is corrupted (its bytes hash to %s, not %s); nothing was exported", e.path, got, e.object)
+		}
+		if archive && path.Base(e.path) == emptyFolderMark {
+			return os.MkdirAll(filepath.Join(out, filepath.FromSlash(path.Dir(e.path))), 0o755)
+		}
+		target, err := placeable(out, e.path)
+		if err != nil {
 			return err
 		}
 		r.Files, r.TextFiles, r.Bytes = r.Files+1, r.TextFiles+1, r.Bytes+int64(len(data))
@@ -232,18 +266,14 @@ func writeText(dir, rev, out string, archive bool, keep func(string) (string, bo
 		case "120000":
 			return os.Symlink(string(data), target)
 		case "100755":
-			return os.WriteFile(target, data, 0o755)
+			return writeNew(target, data, 0o755)
 		}
-		return os.WriteFile(target, data, 0o644)
+		return writeNew(target, data, 0o644)
 	})
 }
 
-// writeMedia writes rev's media that keep keeps from the store, each checked against its sha256.
-func writeMedia(dir, rev, out string, keep func(string) (string, bool), r *exportResult) error {
-	media, err := assetsAt(dir, rev)
-	if err != nil {
-		return err
-	}
+// writeMedia writes the media that keep keeps from the store, each checked against its sha256.
+func writeMedia(dir, out string, media map[string]asset, keep func(string) (string, bool), r *exportResult) error {
 	objects := objectsDir(dir)
 	for _, p := range slices.Sorted(maps.Keys(media)) {
 		rel, ok := keep(p)
@@ -257,8 +287,12 @@ func writeMedia(dir, rev, out string, keep func(string) (string, bool), r *expor
 		if !store.Has(objects, a.Sha256) {
 			return codedError{code: "missing_media", err: fmt.Errorf("%s of %s isn't in this folder's store (.v2/objects); nothing was exported", p, r.Name)}
 		}
+		target, err := placeable(out, rel)
+		if err != nil {
+			return err
+		}
 		// Get clones the object and checks the clone's sha256 before it takes the file's name.
-		if err := store.Get(objects, a.Sha256, filepath.Join(out, filepath.FromSlash(rel))); err != nil {
+		if err := store.Get(objects, a.Sha256, target); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
 		}
 		r.Files, r.MediaFiles, r.Bytes = r.Files+1, r.MediaFiles+1, r.Bytes+a.Size
@@ -266,18 +300,43 @@ func writeMedia(dir, rev, out string, keep func(string) (string, bool), r *expor
 	return nil
 }
 
-// gitObjectID is the id git gives a blob holding data: sha1, or sha256 in a repository that uses it
-// (a 64-character id).
-func gitObjectID(data []byte, idLen int) string {
-	header := fmt.Sprintf("blob %d\x00", len(data))
-	if idLen == 64 {
-		h := sha256.New()
-		h.Write([]byte(header))
-		h.Write(data)
-		return hex.EncodeToString(h.Sum(nil))
+// placeable is where rel goes in out, if nothing is there yet and no folder on the way is a link or a
+// file. A link in the version would send a later file outside out, and on a disk that ignores case
+// Notes.txt and notes.txt are one file: either way the export stops instead of writing over one.
+func placeable(out, rel string) (string, error) {
+	parts := strings.Split(rel, "/")
+	here := out
+	for i, part := range parts {
+		here = filepath.Join(here, part)
+		fi, err := os.Lstat(here)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if i == len(parts)-1 || !fi.IsDir() {
+			return "", fmt.Errorf("can't export %s: %s is already taken in the new folder (a link, or a name that differs only in case on this disk); nothing was exported", rel, strings.Join(parts[:i+1], "/"))
+		}
 	}
+	target := filepath.Join(out, filepath.FromSlash(rel))
+	return target, os.MkdirAll(filepath.Dir(target), 0o755)
+}
+
+// writeNew writes data to a new file at path, and fails if something is there.
+func writeNew(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+
+// gitObjectID is the sha1 id git gives a blob holding data.
+func gitObjectID(data []byte) string {
 	h := sha1.New() //nolint:gosec // git's object id, see the import
-	h.Write([]byte(header))
+	h.Write([]byte("blob " + strconv.Itoa(len(data)) + "\x00"))
 	h.Write(data)
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -179,10 +179,11 @@ func TestUpdateNoticeAtMostOnceADay(t *testing.T) {
 	site, env, installedBin, _ := installed(t)
 	publish(t, site, "v0.9.1", []byte("unused"), releaseKey)
 	notice := "v2 v0.9.1 is out (you have v0.9.0): run v2 update\n"
-	if out, _ := runBin(t, installedBin, t.TempDir(), env, "log"); !strings.Contains(out, notice) {
+	// comments: log, restore, export and archive add read only this computer's folders and never check.
+	if out, _ := runBin(t, installedBin, t.TempDir(), env, "comments"); !strings.Contains(out, notice) {
 		t.Fatalf("first command: %q", out)
 	}
-	if out, _ := runBin(t, installedBin, t.TempDir(), env, "log"); strings.Contains(out, "is out") {
+	if out, _ := runBin(t, installedBin, t.TempDir(), env, "comments"); strings.Contains(out, "is out") {
 		t.Fatalf("second command the same day: %q", out)
 	}
 	if n := strings.Count(strings.Join(site.calls, " "), "cli:latest"); n != 1 {

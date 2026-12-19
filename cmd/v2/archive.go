@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/agentnativeinc/v2/internal/gitx"
 	"github.com/agentnativeinc/v2/internal/store"
 	"github.com/agentnativeinc/v2/internal/walk"
 	"github.com/spf13/cobra"
@@ -54,13 +56,12 @@ func archiveCmd() *cobra.Command {
 			return nil
 		},
 	}
-	add.Flags().StringVar(&in.folder, "folder", "", "the archive folder; made (with v2 init --layout archive) if it isn't one yet")
+	add.Flags().StringVar(&in.folder, "folder", "", "the archive folder (required); made (with v2 init --layout archive) if it doesn't exist or is empty")
 	add.Flags().StringVar(&in.as, "as", "", "the folder's path inside the archive (default: its own name); an earlier copy there is replaced")
 	add.Flags().StringVarP(&in.message, "message", "m", "", "the version's title (default: \"archive <path>\")")
 	add.Flags().StringVar(&in.at, "time", "", "when it was made, RFC 3339 (default: now), e.g. 2026-12-19T10:04:00Z")
 	add.Flags().StringArrayVar(&meta, "meta", nil, "key=value to keep with the version, repeatable; with id=<x>, adding the same id again returns its version")
-	_ = add.MarkFlagRequired("folder")
-	c.AddCommand(withJSON(add))
+	c.AddCommand(withJSON(local(add)))
 	return c
 }
 
@@ -95,7 +96,7 @@ func parseMeta(pairs []string) (map[string]string, error) {
 		}
 		meta[k] = v
 	}
-	return meta, refuseSecrets("--meta", mapValues(meta)...)
+	return meta, nil
 }
 
 func mapValues(m map[string]string) []string {
@@ -107,12 +108,22 @@ func mapValues(m map[string]string) []string {
 }
 
 func runArchiveAdd(src string, in archiveInput) (archiveResult, error) {
-	srcAbs, err := filepath.Abs(src)
+	if strings.TrimSpace(in.folder) == "" {
+		return archiveResult{}, codedError{code: "usage", err: errors.New("give the archive folder with --folder")}
+	}
+	folder, err := filepath.Abs(in.folder)
 	if err != nil {
 		return archiveResult{}, err
 	}
-	if fi, err := os.Stat(srcAbs); err != nil || !fi.IsDir() {
-		return archiveResult{}, codedError{code: "not_found", err: fmt.Errorf("%s isn't a folder", src)}
+	// A retry of an add that worked returns its version, even when the source is gone by now.
+	if id, ok := in.meta["id"]; ok && isArchive(folder) {
+		found, err := versionsWithMeta(folder, map[string]string{"id": id})
+		if err != nil {
+			return archiveResult{}, err
+		}
+		if len(found) > 0 {
+			return archived(folder, found[len(found)-1], false)
+		}
 	}
 	at, err := savedAtFlag(in.at)
 	if err != nil {
@@ -121,36 +132,50 @@ func runArchiveAdd(src string, in archiveInput) (archiveResult, error) {
 	if err := refuseSecrets("-m", in.message); err != nil {
 		return archiveResult{}, err
 	}
+	if err := refuseSecrets("--meta", mapValues(in.meta)...); err != nil {
+		return archiveResult{}, err
+	}
+	srcAbs, err := filepath.Abs(src)
+	if err != nil {
+		return archiveResult{}, err
+	}
 	as, err := archivePath(cmp.Or(in.as, filepath.Base(srcAbs)))
 	if err != nil {
 		return archiveResult{}, err
 	}
-	dir, err := openArchive(in.folder)
-	if err != nil {
+	// A link to the folder is archived as the folder it points at; links inside it stay links.
+	root, err := filepath.EvalSymlinks(srcAbs)
+	if fi, statErr := os.Stat(root); err != nil || statErr != nil || !fi.IsDir() {
+		return archiveResult{}, codedError{code: "not_found", err: fmt.Errorf("%s isn't a folder", src)}
+	}
+	// Before anything is written: an archive inside the source would change the app's own folder.
+	if inside(root, folder) || inside(folder, root) {
+		return archiveResult{}, codedError{code: "usage", err: fmt.Errorf("%s and the archive folder %s can't be inside each other", src, folder)}
+	}
+	if err := checkArchivable(root); err != nil {
 		return archiveResult{}, err
 	}
-	if inside(srcAbs, dir) || inside(dir, srcAbs) {
-		return archiveResult{}, codedError{code: "usage", err: fmt.Errorf("%s and the archive folder %s can't be inside each other", src, dir)}
-	}
-	if id, ok := in.meta["id"]; ok {
-		found, err := versionsWithMeta(dir, map[string]string{"id": id})
-		if err != nil {
-			return archiveResult{}, err
-		}
-		if len(found) > 0 {
-			return archived(dir, found[len(found)-1], false)
-		}
+	dir, err := openArchive(folder)
+	if err != nil {
+		return archiveResult{}, err
 	}
 	if err := refuseStopped(dir); err != nil {
 		return archiveResult{}, err
 	}
-	if err := checkArchivable(srcAbs); err != nil {
+	// Only saved files may be replaced: they stay in their versions.
+	dirty, err := unsaved(dir)
+	if err != nil {
 		return archiveResult{}, err
 	}
-	if err := replaceWithCopy(dir, srcAbs, as); err != nil {
-		return archiveResult{}, err
+	// The records and ignore files v2 itself wrote into a new archive aren't anyone's changes.
+	dirty = slices.DeleteFunc(dirty, func(line string) bool {
+		_, p, _ := strings.Cut(line, " ")
+		return p == ".gitignore" || p == ".v2ignore" || strings.HasPrefix(p, ".v2/")
+	})
+	if len(dirty) > 0 {
+		return archiveResult{}, codedError{code: "unsaved", err: fmt.Errorf("nothing archived: the archive folder %s has %d unsaved change(s), which this add could overwrite or save under its id:\n  %s\nSave them (`v2 save` in the archive folder) or undo them, then add again", dir, len(dirty), strings.Join(firstTen(dirty), "\n  "))}
 	}
-	version, err := saveVersion(dir, saveInput{
+	version, err := addCopy(dir, root, as, saveInput{
 		message: cmp.Or(in.message, "archive "+as),
 		changes: []change{{Text: fmt.Sprintf("archived %s as %s", filepath.Base(srcAbs), as)}},
 		savedAt: at, always: true, meta: in.meta, archived: as,
@@ -159,6 +184,109 @@ func runArchiveAdd(src string, in archiveInput) (archiveResult, error) {
 		return archiveResult{}, err
 	}
 	return archived(dir, version, true)
+}
+
+// addCopy puts a copy of src at as in the archive at dir and saves the archive as a version. Until the
+// version is recorded, the earlier copy at as and v2's records are kept, and a failure puts them back.
+func addCopy(dir, src, as string, in saveInput) (string, error) {
+	target := filepath.Join(dir, filepath.FromSlash(as))
+	if err := realFolders(dir, as); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", err
+	}
+	// Both temporary folders end in .v2tmp, which an archive never saves, and are named for this run only.
+	stage, err := os.MkdirTemp(filepath.Dir(target), filepath.Base(target)+".new.*.v2tmp")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	if err := copyTree(src, filepath.Join(stage, "copy")); err != nil {
+		return "", err
+	}
+	aside, err := os.MkdirTemp(filepath.Dir(target), filepath.Base(target)+".old.*.v2tmp")
+	if err != nil {
+		return "", err
+	}
+	records, err := keepRecords(dir)
+	if err != nil {
+		return "", errors.Join(err, os.RemoveAll(aside))
+	}
+	old := filepath.Join(aside, "old")
+	_, err = os.Lstat(target)
+	hadOld := err == nil
+	if hadOld {
+		if err := os.Rename(target, old); err != nil {
+			return "", errors.Join(err, os.RemoveAll(aside))
+		}
+	}
+	before, _ := listVersions(dir)
+	version, err := "", os.Rename(filepath.Join(stage, "copy"), target)
+	if err == nil {
+		version, err = saveVersion(dir, in)
+	}
+	if after, _ := listVersions(dir); err != nil && len(after) == len(before) {
+		// No version was recorded: the archive goes back to how it was.
+		undo := []error{err, os.RemoveAll(target)}
+		if hadOld {
+			undo = append(undo, os.Rename(old, target))
+		}
+		undo = append(undo, records.put(dir))
+		return "", errors.Join(append(undo, os.RemoveAll(aside))...)
+	}
+	return version, errors.Join(err, os.RemoveAll(aside))
+}
+
+// savedRecords is what a save rewrites in an archive folder, kept to put back after a failed add.
+type savedRecords struct {
+	files map[string][]byte // path in the folder -> bytes; nil bytes for a file that wasn't there
+	head  string            // the commit HEAD was on, "" for none
+}
+
+// recordFiles are the files a save writes besides the store, which only gains objects.
+var recordFiles = []string{assetsFile, commitFile, ".gitignore"}
+
+func keepRecords(dir string) (savedRecords, error) {
+	r := savedRecords{files: map[string][]byte{}}
+	for _, p := range recordFiles {
+		b, err := os.ReadFile(filepath.Join(dir, p))
+		if err != nil && !os.IsNotExist(err) {
+			return r, err
+		}
+		r.files[p] = b
+	}
+	head, err := gitx.Run(dir, "rev-parse", "-q", "--verify", "HEAD")
+	if err == nil {
+		r.head = strings.TrimSpace(head)
+	}
+	return r, nil
+}
+
+// put writes the records back, and git's index and HEAD with them.
+func (r savedRecords) put(dir string) error {
+	var errs []error
+	for _, p := range recordFiles {
+		path := filepath.Join(dir, p)
+		if r.files[p] == nil {
+			errs = append(errs, ignoreMissing(os.Remove(path)))
+			continue
+		}
+		errs = append(errs, walk.WriteFile(path, r.files[p]))
+	}
+	if r.head == "" {
+		_, err := gitx.Run(dir, "read-tree", "--empty")
+		return errors.Join(append(errs, err)...)
+	}
+	_, err := gitx.Run(dir, "reset", "-q", r.head)
+	return errors.Join(append(errs, err)...)
+}
+
+func ignoreMissing(err error) error {
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 // archived is the result for version v of the archive at dir.
@@ -186,26 +314,45 @@ func savedAtFlag(at string) (string, error) {
 	return t.UTC().Format(time.RFC3339), nil
 }
 
-// archivePath checks --as: a path inside the archive that isn't one of v2's or git's own.
+// archivePath checks --as: a path inside the archive that isn't one of v2's or git's own, and that
+// no ignore rule of an archive leaves out.
 func archivePath(as string) (string, error) {
 	p := filepath.ToSlash(filepath.Clean(as))
-	if filepath.IsAbs(as) || p == "." || strings.HasPrefix(p, ".") || !insideProject(p) || strings.HasSuffix(p, ".v2tmp") || strings.ContainsAny(p, "\r\n") {
-		return "", codedError{code: "usage", err: fmt.Errorf("--as %q: give a path inside the archive, like r12 or revisions/r12, that doesn't start with a dot", as)}
+	bad := filepath.IsAbs(as) || p == "." || strings.HasPrefix(p, ".") || !insideProject(p)
+	for part := range strings.SplitSeq(p, "/") {
+		bad = bad || refusedName(part) != ""
+	}
+	if bad {
+		return "", codedError{code: "usage", err: fmt.Errorf("--as %q: give a path inside the archive, like r12 or revisions/r12, that doesn't start with a dot or name git's or v2's own files", as)}
 	}
 	return p, nil
 }
 
-// openArchive is the archive folder at folder, made there if it isn't a v2 folder yet.
-func openArchive(folder string) (string, error) {
-	if strings.TrimSpace(folder) == "" {
-		return "", codedError{code: "usage", err: errors.New("give the archive folder with --folder")}
+// refusedName says why an archive can't keep a file or folder named name exactly, or "".
+func refusedName(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case slices.Contains([]string{".git", ".gitignore", ".gitattributes", ".gitmodules", ".v2", emptyFolderMark}, lower):
+		return "git or v2 reads it as its own and would leave files out or change them"
+	case strings.HasSuffix(lower, ".v2tmp"), name == ".DS_Store":
+		return "an archive never saves it"
+	case strings.ContainsAny(name, "\r\n\\"):
+		return "a line break or a backslash in a name can't be saved"
 	}
-	dir, err := filepath.Abs(folder)
-	if err != nil {
-		return "", err
-	}
-	_, err = os.Stat(filepath.Join(dir, assetsFile))
+	return ""
+}
+
+// openArchive is the archive folder at dir, made there if it doesn't exist or is empty.
+func openArchive(dir string) (string, error) {
+	_, err := os.Stat(filepath.Join(dir, assetsFile))
 	if os.IsNotExist(err) {
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return "", readErr
+		}
+		if len(entries) > 0 {
+			return "", codedError{code: "usage", err: fmt.Errorf("%s holds files and isn't a v2 archive folder; give a new or empty folder, or one made with `v2 init --layout archive`", dir)}
+		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return "", err
 		}
@@ -246,48 +393,28 @@ func followedPath(p string) string {
 	}
 }
 
-// checkArchivable refuses a folder that wouldn't come back exactly: one holding a git repository or
-// git's own settings files, which would change what git keeps, or a name with a line break, which
-// can't be written to .gitignore.
+// checkArchivable refuses a folder that wouldn't come back exactly: one holding a git repository,
+// git's or v2's own settings files, or a name an archive can't keep.
 func checkArchivable(src string) error {
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, p)
-		switch name := d.Name(); {
-		case rel == ".":
-		case walk.AppleDouble(filepath.ToSlash(rel)):
+		if rel == "." {
+			return nil
+		}
+		if walk.AppleDouble(filepath.ToSlash(rel)) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
-		case name == ".git" || name == ".gitignore" || name == ".gitattributes" || name == ".gitmodules" || name == emptyFolderMark:
-			return fmt.Errorf("can't archive %s: it holds %s, and git would then leave files out or change them; remove it and add the folder again", src, rel)
-		case strings.ContainsAny(name, "\r\n"):
-			return fmt.Errorf("can't archive %s: %q has a line break in its name; rename it", src, rel)
+			return nil
+		}
+		if why := refusedName(d.Name()); why != "" && d.Name() != ".DS_Store" {
+			return fmt.Errorf("can't archive %s: it holds %q, and %s; rename or remove it and add the folder again", src, rel, why)
 		}
 		return nil
 	})
-}
-
-// replaceWithCopy puts a copy of src at as in the archive at dir, replacing what was there. The copy is
-// made beside it first, so a copy that fails leaves the archive as it was.
-func replaceWithCopy(dir, src, as string) error {
-	target := filepath.Join(dir, filepath.FromSlash(as))
-	if err := realFolders(dir, as); err != nil {
-		return err
-	}
-	tmp := target + ".v2tmp"
-	if err := os.RemoveAll(tmp); err != nil {
-		return err
-	}
-	if err := copyTree(src, tmp); err != nil {
-		return errors.Join(err, os.RemoveAll(tmp))
-	}
-	if err := os.RemoveAll(target); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
 }
 
 // realFolders refuses a path inside the archive that goes through a link, so a copy can't land
@@ -316,14 +443,15 @@ func realFolders(dir, as string) error {
 const emptyFolderMark = ".v2-empty-folder"
 
 // copyTree copies the folder src to dst: files as clones where the disk can (instant, no extra
-// space), links as links, an empty folder with emptyFolderMark in it, the Mac's ._ files left out.
+// space), links as links, an empty folder with emptyFolderMark in it, the Mac's ._ files and .DS_Store
+// left out.
 func copyTree(src, dst string) error {
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, p)
-		if rel != "." && walk.AppleDouble(filepath.ToSlash(rel)) {
+		if rel != "." && (walk.AppleDouble(filepath.ToSlash(rel)) || d.Name() == ".DS_Store") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

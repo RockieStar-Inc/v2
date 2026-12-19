@@ -23,17 +23,20 @@ An archive folder differs from a video project in these ways:
 - Every binary file goes to the store (`.v2/objects`), at any path. Every text file goes to git, at any path, also in `assets/` and `out/`.
 - `.v2ignore` holds only `.DS_Store` and `*.v2tmp`. There is no default `/media/` rule.
 - v2 writes no `AGENTS.md`, `CLAUDE.md` or `README.md`, and no git hook.
-- Git in the folder reads no global ignore file (`core.excludesFile` is `/dev/null`) and converts no line endings (`core.autocrlf=false`), so every file comes back byte for byte.
+- Git in the folder reads no global ignore file (`core.excludesFile` is `/dev/null`) and converts no line endings (`core.autocrlf=false`), so every file comes back byte for byte. It runs no hook (`core.hooksPath` is `/dev/null`), so no program that a global git setting names runs there.
+- Running `v2 init --layout archive` again is safe: the media the folder lists stay out of git.
 
 `.v2/config.json` records `"layout": "archive"`. `v2 init` with another layout in the same folder is refused.
 
 ### `v2 archive add`
 
-1. If `--folder` is not a v2 folder yet, v2 makes it one, like `v2 init --layout archive`. A v2 video project is refused.
-2. When `--meta id=<x>` is given and a version already has `id=<x>`, v2 returns that version (`"created": false`) and changes nothing. That makes a retry safe.
-3. v2 refuses a source folder that holds `.git`, `.gitignore`, `.gitattributes`, `.gitmodules` or `.v2-empty-folder`, or a name with a line break. Git would leave files out, change them, or be unable to list them.
-4. v2 copies the folder to `<archive>/<as>.v2tmp` (APFS clones on a Mac when on the same volume, so no extra disk space), then moves it to `<archive>/<as>`. An earlier copy at `<as>` is replaced; it stays in its own version. `--as` defaults to the folder's name. It must be a path inside the archive that does not start with a dot.
-5. v2 saves a new version. Every add makes a version, also when no file changed, so each `id` maps to exactly one version. `-m` defaults to `archive <as>`. `--time` sets `saved_at` (stored in UTC). The `--meta` pairs and the `--as` path are stored in the version's `.v2/commit.json` as `meta` and `archived`.
+1. `--folder` is required. When `--meta id=<x>` is given and a version already has `id=<x>`, v2 returns that version (`"created": false`) and changes nothing. That makes a retry safe, also when the source folder is gone by now.
+2. A source that is a link to a folder is archived as the folder it points at. Links inside the source stay links.
+3. Before v2 writes anything, it refuses a source and an archive folder that are inside each other (`usage`), and a source that holds a name an archive can't keep: `.git`, `.gitignore`, `.gitattributes`, `.gitmodules`, `.v2` or `.v2-empty-folder` in any case, a name ending in `.v2tmp`, or a name with a line break or a backslash. Git or v2 would leave such files out or change them. The Mac's `.DS_Store` and `._*` files are not copied.
+4. If `--folder` doesn't exist or is empty, v2 makes it an archive folder, like `v2 init --layout archive`. A folder with other files in it, and a v2 video project, are refused (`usage`).
+5. If the archive folder has unsaved changes, v2 refuses (`unsaved`): the add could overwrite them or save them under its id.
+6. v2 copies the folder into a staging folder named for this run (`<as>.new.<random>.v2tmp`, APFS clones on a Mac when on the same volume, so no extra disk space), moves an earlier copy at `<as>` aside, and moves the new copy to `<as>`. `--as` defaults to the folder's name. It must be a path inside the archive whose parts don't start with a dot, end in `.v2tmp`, or name git's or v2's own files.
+7. v2 saves a new version. If that fails before the version is recorded, v2 puts the earlier copy and its records back, so the archive is as it was. Every add makes a version, also when no file changed, so each `id` maps to exactly one version. `-m` defaults to `archive <as>`. `--time` sets `saved_at` (stored in UTC). The `--meta` pairs and the `--as` path are stored in the version's `.v2/commit.json` as `meta` and `archived`.
 
 Git keeps no empty folders. So `archive add` puts an empty `.v2-empty-folder` file in each empty folder, and `export` makes the folder again without that file. The Mac's `._*` files are not copied.
 
@@ -45,15 +48,18 @@ Each version holds every folder added until then. For example, after `--as r11` 
 
 - It works in any v2 folder: an archive folder or a video project. `--folder` defaults to the folder you are in.
 - `dest-dir` must not exist yet, or must be an empty folder. A non-empty folder or a file is refused (`dest_not_empty`). A folder inside the project is refused too.
-- v2 writes into `<dest-dir>.v2tmp` and renames that to `dest-dir` only when every file is written and checked. A failed export leaves nothing.
-- Text comes from git. Each file's bytes are checked against its git object id. Media comes from the store as clones where the disk can. Each file's sha256 is checked before the file gets its name.
+- v2 writes into a staging folder named for this run (`<dest-dir>.<random>.v2tmp`) and renames it to `dest-dir` only when every file is written and checked. A failed export leaves nothing, and nothing already on disk is removed. If something appeared at `dest-dir` while the export ran, the export is refused (`dest_not_empty`).
+- It never writes over a file it already wrote, nor through a link in the version. On a disk that ignores case, a version that holds both `Notes.txt` and `notes.txt` is refused instead of losing one.
+- `--path` may name a folder that holds only empty folders.
+- Text comes from git. Each file's bytes are checked against its git object id (git's sha1 ids; a repository that uses sha256 ids is refused). Media comes from the store as clones where the disk can. Each file's sha256 is checked before the file gets its name.
 - It leaves out v2's own records (`.v2/`). In an archive folder, it also leaves out the `.gitignore` and `.v2ignore` that v2 wrote at the top.
-- It never changes the project folder, and it makes no network call. A media file that is not in the store is refused (`missing_media`).
+- It never changes the project folder, and it makes no network call. Like `log`, `restore` and `archive add`, it reads and writes only this computer's folders, so it skips the update check and the setup refresh even when online. A media file that is not in the store is refused (`missing_media`).
 
 ## Offline: `V2_OFFLINE=1` or `--offline`
 
 - The once-a-day update check and the setup refresh after an update do not run.
 - Every HTTP request in the process fails before it connects: calls to v2.video, blob downloads, release downloads.
+- Git runs no hook (`core.hooksPath` is `/dev/null` for every git run), so no hook program can reach the network.
 - Commands that do nothing without the network fail at once with code `offline`: `clone`, `login`, `logout`, `push`, `publish`, `unpublish`, `people`, `review`, `folders`, `sync`, `propose`, `update`, `setup`.
 - Local commands carry on without the site, as they do when the site does not answer. `save` skips its check for a newer version on the site. `comments` lists only local comments and gives the reason in `site_error`. `diff` serves only the videos the folder has. A `restore` that needs a video from the site fails with code `offline` and changes nothing.
 - `V2_OFFLINE` is on for any value except empty, `0`, `false`, `no` and `off`.
@@ -72,10 +78,11 @@ Any failure exits with 1 and prints:
 
 | `code` | Meaning |
 |---|---|
-| `usage` | Bad flags or arguments. |
+| `usage` | Bad flags or arguments, a missing argument or `--folder`, or folders that can't be used together. |
 | `not_found` | No such version, no version with that `--meta`, no such `--path`, or a missing source folder. |
 | `dest_not_empty` | The export destination exists and is not an empty folder. |
 | `missing_media` | A media file of the version is not in this folder's store. |
+| `unsaved` | The archive folder has unsaved changes that `archive add` could overwrite. |
 | `offline` | The command needs the network, and v2 is offline. |
 | `error` | Anything else. Read `message`. |
 

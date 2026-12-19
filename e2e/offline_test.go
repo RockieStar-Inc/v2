@@ -115,8 +115,12 @@ func TestOfflineMakesNoNetworkCall(t *testing.T) {
 		t.Fatal("offline, v2 checked for updates")
 	}
 
-	// The control: online, the same build asks the site for a newer version.
+	// The control: online, the same build asks the site for a newer version (log, a local command, doesn't).
 	run(proj, env, "log")
+	if requests.Load() != 0 {
+		t.Fatal("online, log checked for updates; it reads only this folder")
+	}
+	run(proj, env, "comments")
 	if requests.Load() == 0 {
 		t.Fatal("online, the update check made no request, so the test above proves nothing")
 	}

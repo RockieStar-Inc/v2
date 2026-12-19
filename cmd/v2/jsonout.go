@@ -9,7 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -34,9 +35,25 @@ func startJSON() {
 	}
 }
 
-// wantsJSON says whether the run asked for --json, also when its flags didn't parse.
+// wantsJSON says whether the run asked for --json, also when its flags didn't parse: --json or
+// --json=<true>, before any "--".
 func wantsJSON() bool {
-	return jsonOut || slices.Contains(os.Args[1:], "--json")
+	if jsonOut {
+		return true
+	}
+	for _, a := range os.Args[1:] {
+		if a == "--" {
+			return false
+		}
+		if a == "--json" {
+			return true
+		}
+		if v, ok := strings.CutPrefix(a, "--json="); ok {
+			on, err := strconv.ParseBool(v)
+			return err == nil && on
+		}
+	}
+	return false
 }
 
 // emit prints v as the command's JSON result when --json is on, and reports whether it did.
