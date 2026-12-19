@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -43,11 +44,31 @@ ffmpeg2pass-*
 *.v2tmp
 `
 
-// runInit makes dir a v2 project with the standard folders. Safe to run again, and safe in an
-// existing git repo: it never touches history, and existing files stay where they are.
-func runInit(dir string) error {
+// archiveIgnore: what an archive folder never saves. It keeps everything else exactly, so no media,
+// build or cache folder is left out.
+const archiveIgnore = `# Never saved by v2 (same format as .gitignore). An archive keeps everything else.
+.DS_Store
+*.v2tmp
+`
+
+// runInit makes dir a v2 project with the standard folders, or with layout "archive" a plain archive
+// folder. Safe to run again, and safe in an existing git repo: it never touches history, and existing
+// files stay where they are.
+func runInit(dir, layout string) error {
 	if err := checkPlace(dir); err != nil {
 		return err
+	}
+	if err := keepLayout(dir, layout); err != nil {
+		return err
+	}
+	if layout == layoutArchive {
+		if err := setUpArchive(dir); err != nil {
+			return err
+		}
+		abs, _ := filepath.Abs(dir)
+		fmt.Println("v2 archive ready in", abs)
+		fmt.Println("add a folder as a new version with `v2 archive add <folder> --folder .`; get one back with `v2 export`")
+		return nil
 	}
 	if err := setUpProject(dir); err != nil {
 		return err
@@ -90,6 +111,53 @@ func setUpProject(dir string) error {
 		return err
 	}
 	return appendOnce(filepath.Join(dir, "CLAUDE.md"), "@AGENTS.md", "@AGENTS.md\n")
+}
+
+// keepLayout refuses init with a layout other than the one the folder was made with.
+func keepLayout(dir, layout string) error {
+	var cfg config
+	path := filepath.Join(dir, configFile)
+	if _, err := os.Stat(path); os.IsNotExist(err) { // a new folder takes any layout
+		return nil
+	}
+	if err := readJSON(path, &cfg); err != nil {
+		return err
+	}
+	if was := cmp.Or(cfg.Layout, layoutVideo); was != layout {
+		return codedError{code: "usage", err: fmt.Errorf("this folder is already a v2 %s folder; its layout can't change to %s", was, layout)}
+	}
+	return nil
+}
+
+// setUpArchive makes dir an archive folder: git for text, the store for binaries, and none of a video
+// project's folders, rules, hooks or agent files. Git here reads no ignore file but the folder's own
+// and converts no line endings, so every file comes back byte for byte.
+func setUpArchive(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); os.IsNotExist(err) {
+		if _, err := gitx.Run(dir, "init", "-q"); err != nil {
+			return err
+		}
+	} else if _, err := gitx.Run(dir, "--version"); err != nil {
+		return err
+	}
+	for _, kv := range [][2]string{{"core.excludesFile", os.DevNull}, {"core.autocrlf", "false"}} {
+		if _, err := gitx.Run(dir, "config", kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".v2/objects"), 0o755); err != nil {
+		return err
+	}
+	for path, content := range map[string]string{
+		assetsFile:  "{}\n",
+		configFile:  "{\n  \"assemble\": \"\",\n  \"render\": \"\",\n  \"layout\": \"archive\"\n}\n",
+		".v2ignore": archiveIgnore,
+	} {
+		if err := writeIfMissing(filepath.Join(dir, path), content); err != nil {
+			return err
+		}
+	}
+	return writeExclude(dir, nil)
 }
 
 func refreshAgentsFile(dir string) error {

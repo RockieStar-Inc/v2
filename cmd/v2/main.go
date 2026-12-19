@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
@@ -32,28 +33,25 @@ Getting started:
 Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 		Version:      version,
 		SilenceUsage: true, // on error, print just the error, not the whole help text
-		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			startJSON()
+			if offline() {
+				return goOffline(cmd) // no update check and no setup refresh: both use the network
+			}
 			if cmd.Name() != "update" {
 				notifyUpdate()
 			}
 			if cmd.Name() != "update" && cmd.Name() != "setup" {
 				setUpNewVersion()
 			}
+			return nil
 		},
 	}
+	root.PersistentFlags().BoolVar(&offlineFlag, "offline", false, "make no network call (same as V2_OFFLINE=1); commands that need v2.video fail at once")
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return codedError{code: "usage", err: err} })
 
 	root.AddCommand(
-		&cobra.Command{
-			Use:   "init",
-			Short: "Start tracking this folder",
-			Args:  cobra.NoArgs,
-			RunE: func(*cobra.Command, []string) error {
-				if err := media.Need(); err != nil {
-					return err
-				}
-				return runInit(".")
-			},
-		},
+		initCmd(),
 		&cobra.Command{
 			Use:   "guide",
 			Short: "Print how an agent uses v2, for this version",
@@ -63,58 +61,60 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 				return err
 			},
 		},
-		setupCmd(),
+		remote(setupCmd()),
 		cloneCmd(),
 		importCmd(),
 		saveCmd(),
 		diffCmd(),
-		&cobra.Command{
+		withJSON(&cobra.Command{
 			Use:   "log",
 			Short: "List saved versions, newest first",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runLog(".") },
-		},
-		&cobra.Command{
+		}),
+		withJSON(&cobra.Command{
 			Use:   "comments",
 			Short: "List open comments from the v2 diff page and v2.video",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runComments(".") },
-		},
-		&cobra.Command{
+		}),
+		remote(&cobra.Command{
 			Use:   "login",
 			Short: "Sign in to v2.video in the browser, so push can upload",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runLogin() },
-		},
-		&cobra.Command{
+		}),
+		remote(&cobra.Command{
 			Use:   "logout",
 			Short: "Sign this computer out of v2.video",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runLogout() },
-		},
-		pushCmd(),
-		publishCmd(),
-		&cobra.Command{
+		}),
+		remote(pushCmd()),
+		remote(publishCmd()),
+		remote(&cobra.Command{
 			Use:   "unpublish",
 			Short: "Make this project private again: only you and the people you added can watch it",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runVisibility(".", "private") },
-		},
-		peopleCmd(),
-		&cobra.Command{
+		}),
+		remote(peopleCmd()),
+		remote(&cobra.Command{
 			Use:   "review [vN]",
 			Short: "Let clients watch a pushed version (the latest if none is given)",
 			Args:  cobra.MaximumNArgs(1),
 			RunE:  func(_ *cobra.Command, args []string) error { return runReview(".", args) },
-		},
-		foldersCmd(),
-		&cobra.Command{
+		}),
+		remote(foldersCmd()),
+		withJSON(&cobra.Command{
 			Use:   "restore <vN>",
 			Short: "Bring the folder back to version N of the branch it is on exactly (saved as a new version)",
 			Args:  cobra.ExactArgs(1),
 			RunE:  func(_ *cobra.Command, args []string) error { return runRestore(".", args[0]) },
-		},
-		syncCmd(),
+		}),
+		archiveCmd(),
+		exportCmd(),
+		remote(syncCmd()),
 		&cobra.Command{
 			Use:   "branch [name] [vN]",
 			Short: "List the branches; with a name, make that branch from main's newest version, or from main's vN, and move this folder onto it",
@@ -127,23 +127,26 @@ Needs git and ffmpeg. ` + platform.InstallHint("ffmpeg") + `.`,
 			Args:  cobra.ExactArgs(1),
 			RunE:  func(_ *cobra.Command, args []string) error { return runSwitch(".", args[0]) },
 		},
-		&cobra.Command{
+		remote(&cobra.Command{
 			Use:   "propose",
 			Short: "Ask the video's owner to merge the branch this folder is on into main",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runPropose(".") },
-		},
+		}),
 		mergeCmd(),
-		&cobra.Command{
+		remote(&cobra.Command{
 			Use:   "update",
 			Short: "Replace this v2 with the latest release, checked against v2.video's signature",
 			Args:  cobra.NoArgs,
 			RunE:  func(*cobra.Command, []string) error { return runUpdate() },
-		},
+		}),
 	)
 
 	// Execute only returns the error; without this the process exits 0 and agents think it worked.
 	if err := root.Execute(); err != nil {
+		if wantsJSON() {
+			emitError(err)
+		}
 		os.Exit(1)
 	}
 }
@@ -280,10 +283,15 @@ func saveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = runSave(".", saveInput{message: message, prompts: prompts, model: model, changes: changes, assemble: assemble, render: render, resolves: resolves})
+			version, err := runSave(".", saveInput{message: message, prompts: prompts, model: model, changes: changes, assemble: assemble, render: render, resolves: resolves})
+			if err != nil {
+				return err
+			}
+			_, err = emit(savedJSON(".", version))
 			return err
 		},
 	}
+	withJSON(c)
 	c.Flags().StringVarP(&message, "message", "m", "", "title: a one-line summary of what this version is")
 	c.Flags().StringArrayVar(&prompts, "prompt", nil, "one of the user's messages that asked for this version, word for word, repeatable")
 	c.Flags().StringVar(&model, "model", "", "the model that made this version, e.g. claude-opus-5-5")
@@ -314,7 +322,7 @@ func diffCmd() *cobra.Command {
 }
 
 func cloneCmd() *cobra.Command {
-	return &cobra.Command{
+	return remote(&cobra.Command{
 		Use:   "clone <address> [dir]",
 		Short: "Download a project from v2.video with all its versions (owner/slug or its link)",
 		Args:  cobra.RangeArgs(1, 2),
@@ -325,5 +333,27 @@ func cloneCmd() *cobra.Command {
 			}
 			return runClone(args[0], dir)
 		},
+	})
+}
+
+func initCmd() *cobra.Command {
+	var layout string
+	c := &cobra.Command{
+		Use:   "init",
+		Short: "Start tracking this folder",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			if layout != layoutVideo && layout != layoutArchive {
+				return codedError{code: "usage", err: fmt.Errorf("--layout is %q or %q, not %q", layoutVideo, layoutArchive, layout)}
+			}
+			if layout == layoutVideo {
+				if err := media.Need(); err != nil {
+					return err
+				}
+			}
+			return runInit(".", layout)
+		},
 	}
+	c.Flags().StringVar(&layout, "layout", layoutVideo, "\"archive\" for a plain archive folder: no project layout, every binary in the store, every text file in git (docs/archive.md)")
+	return c
 }

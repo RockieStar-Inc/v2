@@ -31,6 +31,21 @@ type asset struct {
 type config struct {
 	Assemble string `json:"assemble"`
 	Render   string `json:"render"`
+	// Layout is "archive" for a folder made with `v2 init --layout archive`, and empty for a video project.
+	Layout string `json:"layout,omitempty"`
+}
+
+// The two kinds of folder `v2 init --layout` makes.
+const (
+	layoutVideo   = "video"
+	layoutArchive = "archive"
+)
+
+// isArchive says whether the folder at dir was made with `v2 init --layout archive`: no project
+// layout, every binary in the store wherever it is, every text file in git.
+func isArchive(dir string) bool {
+	cfg, err := readConfig(dir)
+	return err == nil && cfg.Layout == layoutArchive
 }
 
 type commitInfo struct {
@@ -44,6 +59,10 @@ type commitInfo struct {
 	SavedAt  string   `json:"saved_at"`
 	// From is set on main's version made by merging a branch.
 	From *mergedFrom `json:"from,omitempty"`
+	// Meta is what `v2 archive add --meta key=value` recorded with the version.
+	Meta map[string]string `json:"meta,omitempty"`
+	// Archived is the folder `v2 archive add` copied in for this version, like "r12".
+	Archived string `json:"archived,omitempty"`
 }
 
 // findProject returns the project folder that holds dir, looking up from dir like git does.

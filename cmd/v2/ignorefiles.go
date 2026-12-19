@@ -44,12 +44,17 @@ func untrackV2(dir string) ([]string, error) {
 }
 
 // .gitignore gets what v2 stores instead of git and travels with the project;
-// .git/info/exclude gets the .v2ignore patterns and stays local.
+// .git/info/exclude gets the .v2ignore patterns and stays local. A video project leaves assets/ and
+// out/ to v2 whole; an archive folder lists each binary, so a text file anywhere stays in git.
 func writeExclude(dir string, mediaPaths []string) error {
-	stored := append(slices.Clone(alwaysIgnored), "/assets/", "/out/")
+	stored := slices.Clone(alwaysIgnored)
+	archive := isArchive(dir)
+	if !archive {
+		stored = append(stored, "/assets/", "/out/")
+	}
 	slices.Sort(mediaPaths)
 	for _, p := range mediaPaths {
-		if !strings.HasPrefix(p, "assets/") && !strings.HasPrefix(p, "out/") {
+		if archive || !strings.HasPrefix(p, "assets/") && !strings.HasPrefix(p, "out/") {
 			stored = append(stored, "/"+escapeGitignore(p))
 		}
 	}
